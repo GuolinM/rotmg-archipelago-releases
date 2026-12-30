@@ -1,0 +1,64 @@
+name: Publish Mirrored Release
+
+on:
+  push:
+    branches:
+      - 'staging-release-*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout staging branch
+        uses: actions/checkout@v4
+
+      - name: Reassemble and verify release assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 - << "PY"
+          import pathlib, shutil
+          payload = pathlib.Path("payload")
+          dist = pathlib.Path("dist")
+          parts_by_name = {}
+          for p in sorted(payload.glob("*.part.*")):
+              base = p.name.split(".part.", 1)[0]
+              parts_by_name.setdefault(base, []).append(p)
+          if not parts_by_name:
+              raise SystemExit("No split payload chunks found in payload/")
+          for base, parts in parts_by_name.items():
+              out = dist / base
+              with out.open("wb") as w:
+                  for part in sorted(parts):
+                      with part.open("rb") as r:
+                          shutil.copyfileobj(r, w)
+              print(f"Reassembled {out} ({out.stat().st_size} bytes)")
+          PY
+          (cd dist && sha256sum -c ../payload/SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#staging-release-}"
+          echo "Publishing tag: $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target main \
+              --title "RotMG Archipelago $TAG" \
+              --notes-file payload/RELEASE_NOTES.md
+          fi
+
+      - name: Delete temporary staging branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" --delete "$GITHUB_REF_NAME" || true
